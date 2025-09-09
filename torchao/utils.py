@@ -437,7 +437,11 @@ Helper function for implementing aten op or torch function dispatch
 and dispatching to these implementations.
 """
 
-
+"""H
+装饰器工厂
+_implements 本质是一个类方法
+aten_ops_or_torch_fns: 需要注册的ATen操作或torch函数
+"""
 def _implements(cls, aten_ops_or_torch_fns):
     """Use this decorator to implement a function for an aten ops in __torch_dispatch__
     (if user passed in a list of ops)
@@ -454,6 +458,11 @@ def _implements(cls, aten_ops_or_torch_fns):
         ...
 
     """
+
+    # _ATEN_OP_OR_TORCH_FN_TABLE 类级别的字典，用来存放 op
+    # 这里的 op → wrapper 的映射
+    # 每个类独立一张表
+
     if not hasattr(cls, "_ATEN_OP_OR_TORCH_FN_TABLE"):
         cls._ATEN_OP_OR_TORCH_FN_TABLE = {}
 
@@ -463,6 +472,15 @@ def _implements(cls, aten_ops_or_torch_fns):
     if not isinstance(aten_ops_or_torch_fns, (list, tuple)):
         aten_ops_or_torch_fns = [aten_ops_or_torch_fns]
 
+    """H
+    @functools.wraps(op): 把 wrapper 的元信息拷贝成原函数func的(对实际功能无影响)
+    调试时 wrapper.__name__ 显示的就是原函数名字，而不是 "wrapper"
+    生成文档、打印 stack trace、IDE 提示时更清晰
+    
+    wrapper封装: 所有注册的函数统一调用 wrapper(f, types, args, kwargs)
+        - dispatch 系统调用的是 wrapper
+        - 方便后续扩展：加日志什么的
+    """
     def decorator(func):
         for op in aten_ops_or_torch_fns:
 
@@ -504,6 +522,9 @@ def _implements_common_tensor_ops(cls):
             args[0]._apply_fn_to_data(lambda x: func(x, *args[1:], **kwargs)),
         )
 
+    """H
+    判断两个子类实例的元信息是否相同
+    """
     def _same_metadata(self: TorchAOBaseTensor, src: TorchAOBaseTensor) -> bool:
         _tensor_shape_match = all(
             getattr(self, t_name).shape == getattr(src, t_name).shape
@@ -713,9 +734,13 @@ def _get_tensor_impl_constructor(
 
     return tensor_class._LAYOUT_CONSTRUCTOR_TABLE[layout_class]
 
-
+"""H
+位置参数和关键字参数 处理逻辑
+：为内部可能调用 to() 的地方提供统一的base参数预处理逻辑
+"""
 def _get_to_kwargs(self, *args, **kwargs):
     # `torch._C._nn._parse_to` can't handle `layout` argument
+
     for arg in args:
         if isinstance(arg, torch.layout):
             args.remove(arg)
@@ -735,6 +760,9 @@ def _get_to_kwargs(self, *args, **kwargs):
     return kwargs
 
 
+"""H
+中间层子类，基于torch.Tensor封装一些倾向于torchao的功能，提升复用性
+"""
 class TorchAOBaseTensor(torch.Tensor):
     """A util tensor subclass that provides commonly used functions
        new tensor subclass can inherit it to get all the utility functions
@@ -777,6 +805,9 @@ class TorchAOBaseTensor(torch.Tensor):
        `optional_tensor_attribute_names` (List[str]): it's optional to define this field to have the additional boilerplate functions been implemented for you, but this will be need if there are some optional non-Tensor attributes, when defined, this will be a list of names of attributes that can be optional
        Note: Argument order in __init__ and __new__ should match exaclty with tensor_data_names + tensor_attribute_names + optional_tensor_data_names (if present) + optional_tensor_attribute_names (if present)
 
+
+    # 当你定义了 tensor_data_names 和 tensor_attribute_names 后，会自动获得以下函数：
+    # 这些函数主要是处理 tensor 数据和 非 tensor 数据，用于简化子类的开发
 
     If `tensor_data_names` (torch.Tensor data attribute names) and `tensor_attribute_names` (non-torch.Tensor attribute names) are defined, there are some additional
     functions that will be added, this includes:
@@ -852,17 +883,33 @@ class TorchAOBaseTensor(torch.Tensor):
                     cls._ATEN_OP_OR_TORCH_FN_TABLE[parent]
                 )
 
+    # 注册自定义 Tensor 对 Pytorch 函数的实现
     implements = classmethod(_implements)
     _implements_common_tensor_ops = classmethod(_implements_common_tensor_ops)
     __torch_dispatch__ = classmethod(_dispatch__torch_dispatch__)
     __torch_function__ = classmethod(_dispatch__torch_function__)
+    # 注册不同的 tensor 内存布局实现
     register_layout = classmethod(_register_layout)
-    get_tensor_impl_constructor = classmethod(_get_tensor_impl_constructor)
-    _get_to_kwargs = _get_to_kwargs
+    # 根据 layout 类型获取构造函数
+    get_tensor_impl_constructor = classmethod(_get_tensor_impl_constructor)     
+    # to() 参数处理
+    _get_to_kwargs = _get_to_kwargs    
 
+
+    """H
+    如果是继承该类的子类，不会调用父类的构造函数
+    除非子类显式调用 super().__init__()
+    """
     def __init__(self, *args, **kwargs):
         torch._C._log_api_usage_once(str(type(self)))
 
+
+    """H
+    把子类 tensor 实例"展平"，把该实例包含的所有数据分成 
+        - tensor 数据
+        - 非 tensor 数据
+    分开返回
+    """
     def __tensor_flatten__(self):
         if hasattr(self, "tensor_data_names") and hasattr(
             self, "tensor_attribute_names"
@@ -871,7 +918,8 @@ class TorchAOBaseTensor(torch.Tensor):
             if hasattr(self, "optional_tensor_data_names"):
                 for tensor_data_name in self.optional_tensor_data_names:
                     maybe_tensor = getattr(self, tensor_data_name)
-                    if maybe_tensor is not None:
+                    # 一层防御性过滤
+                    if maybe_tensor is not None:    
                         tensor_data_names.append(tensor_data_name)
 
             attr_dict = {
@@ -885,11 +933,13 @@ class TorchAOBaseTensor(torch.Tensor):
 
             return tensor_data_names, attr_dict
 
+        # 特殊情况，子类需自行实现
         raise NotImplementedError(
             "Subclasses should implement __tensor_flatten__ or specify `tensor_data_names` and `tensor_attribute_names` for tensor class before using it"
         )
 
-    @classmethod
+
+    @classmethod    # 不依赖实例参数，仅依赖传入的参数
     def __tensor_unflatten__(
         cls, tensor_data_dict, tensor_attributes, outer_size, outer_stride
     ):
@@ -915,16 +965,21 @@ class TorchAOBaseTensor(torch.Tensor):
                 }
 
             return cls(
-                *required_tensors,
-                *required_attributes,
-                **optional_tensor_dict,
-                **optional_attribute_dict,
+                *required_tensors,              # 解包为位置参数
+                *required_attributes,           # 解包为位置参数
+                **optional_tensor_dict,         # 解包为关键字参数
+                **optional_attribute_dict,      # 解包为关键字参数
             )
 
         raise NotImplementedError(
             "Subclasses should implement __tensor_unflatten__ or specify `tensor_data_names` and `tensor_attribute_names` for tensor class before using it"
         )
 
+
+    """H
+    对所有tensor数据应用传入的函数fn并返回新的子类实例
+    非tensor数据不动
+    """
     def _apply_fn_to_data(self, fn):
         if hasattr(self, "tensor_data_names") and hasattr(
             self, "tensor_attribute_names"
@@ -951,6 +1006,7 @@ class TorchAOBaseTensor(torch.Tensor):
                     for attr_name in self.optional_tensor_attribute_names
                 }
 
+            # 调用 init 函数生成一个新对象，原来的 self 实例并没有被修改
             return self.__class__(
                 *required_tensors,
                 *required_attributes,
@@ -962,6 +1018,10 @@ class TorchAOBaseTensor(torch.Tensor):
             "Subclasses should implement _apply_fn_to_data or specify `tensor_data_names` and `tensor_attribute_names` for tensor class or tensor instance before using it"
         )
 
+
+    """H
+    子类实例的字符串表示
+    """
     def __repr__(self):
         if hasattr(self, "tensor_data_names") and hasattr(
             self, "tensor_attribute_names"
