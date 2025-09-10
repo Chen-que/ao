@@ -493,7 +493,8 @@ def _implements(cls, aten_ops_or_torch_fns):
 
     return decorator
 
-
+"""H
+"""
 def _implements_common_tensor_ops(cls):
     implements = cls.implements
     aten = torch.ops.aten
@@ -618,7 +619,9 @@ def _implements_common_tensor_ops(cls):
             "Subclasses must implement `aten._to_copy.default` or specify `tensor_data_names` and `tensor_attribute_names` for tensor class or tensor instance before using it"
         )
 
-
+"""H
+    处理自定义 tensor 子类的反序列化
+"""
 def _torchao_base_tensor__setstate__(self, state):
     assert hasattr(self, "tensor_data_names") and hasattr(
         self, "tensor_attribute_names"
@@ -655,10 +658,22 @@ def _dispatch__torch_function__(cls, func, types, args=(), kwargs=None):
     ):
         return cls._ATEN_OP_OR_TORCH_FN_TABLE[cls][func](func, types, args, kwargs)
 
+    """H
+        没有自定义函数就关闭 __torch_function__ 的拦截
+        然后直接调用原始函数
+        就是补充一个 fallback
+    """
     with torch._C.DisableTorchFunctionSubclass():
         return func(*args, **kwargs)
 
-
+"""H
+    torch "规范" 的 dispatch 方法函数参数形式
+    cls: 当前调用的 tensor 子类
+    func: 被调用的算子/函数
+    types: 所有参数类型组成的tuple
+    args: 原始位置参数
+    kwargs: 原始关键字参数
+"""
 def _dispatch__torch_dispatch__(cls, func, types, args, kwargs):
     """Use this util function for a common `__torch_dispatch__` implementation
     that dispatches to ops/functions registered with `_implements`
@@ -676,6 +691,10 @@ def _dispatch__torch_dispatch__(cls, func, types, args, kwargs):
 
     arg_types = tuple(type(arg) for arg in args)
     kwarg_types = {k: type(arg) for k, arg in kwargs.items()}
+    
+    # 注意：只要实现了 __torch_dispatch__ ，就不会自动fallback了
+    # 手动fallback 
+    # return super().__torch_dispatch__(func, types, args, kwargs)
     raise NotImplementedError(
         f"{cls.__name__} dispatch: attempting to run unimplemented operator/function: {func=}, {types=}, {arg_types=}, {kwarg_types=}"
     )
@@ -861,6 +880,10 @@ class TorchAOBaseTensor(torch.Tensor):
 
     """
 
+    """H
+    特殊钩子方法，类被继承时自动调用
+    执行时机：子类定义完成时，而非创建子类实例时（类创建钩子，而非实例化钩子）
+    """
     @classmethod
     def __init_subclass__(cls, **kwargs):
         if not hasattr(cls, "_ATEN_OP_OR_TORCH_FN_TABLE"):
@@ -871,6 +894,11 @@ class TorchAOBaseTensor(torch.Tensor):
 
         # define the common ops and __set_state__ for BC
         # if the tensor_data_names and tensor_attribute_names are defined
+        """H
+            需要手动填一遍算子/函数字典，因为该字典是按类组织的
+            然后子类无额外需求，继承通用的  
+                __torch_dispatch__ 和 __torch_dispatch__ 方法即可
+        """
         if hasattr(cls, "tensor_data_names") and hasattr(cls, "tensor_attribute_names"):
             cls._implements_common_tensor_ops()
             cls.__setstate__ = _torchao_base_tensor__setstate__
@@ -883,16 +911,36 @@ class TorchAOBaseTensor(torch.Tensor):
                     cls._ATEN_OP_OR_TORCH_FN_TABLE[parent]
                 )
 
-    # 注册自定义 Tensor 对 Pytorch 函数的实现
+    # _implements 本质是一个装饰器工厂函数
+    # 这里把其封装成类方法，使其变成类属性
+    # 以便子类继承该属性 
     implements = classmethod(_implements)
+
+    # _implements_common_tensor_ops 内实现了一些方法
+    # 注册自定义 Tensor 对 Pytorch 函数的实现
     _implements_common_tensor_ops = classmethod(_implements_common_tensor_ops)
+
+    """H
+        用于拦截所有 tensor 运算(python API,C++/ATen backend)
+        触发时机: 无论是python API还是底层算子
+        优先级高于 __torch_function__
+    """
     __torch_dispatch__ = classmethod(_dispatch__torch_dispatch__)
+
+
+    """H
+        用于拦截 python 层的 tensor 函数调用
+        触发时机: 调用 pytorch 的 python API (即顶层函数/方法)时，例如 x.clone() 
+        不涉及底层算子(C++/ATen)
+    """
     __torch_function__ = classmethod(_dispatch__torch_function__)
+
     # 注册不同的 tensor 内存布局实现
     register_layout = classmethod(_register_layout)
     # 根据 layout 类型获取构造函数
-    get_tensor_impl_constructor = classmethod(_get_tensor_impl_constructor)     
-    # to() 参数处理
+    get_tensor_impl_constructor = classmethod(_get_tensor_impl_constructor)
+
+    # to() 参数预处理
     _get_to_kwargs = _get_to_kwargs    
 
 
